@@ -17,13 +17,18 @@
 package io.netty.handler.codec.compression;
 
 import com.aayushatharva.brotli4j.encoder.BrotliOutputStream;
+import com.aayushatharva.brotli4j.encoder.Encoder;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.buffer.UnpooledByteBufAllocator;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -158,5 +163,55 @@ public class BrotliDecoderTest {
             decompressed.addComponent(true, msg);
         }
         return decompressed;
+    }
+
+    @Test
+    public void testZipBombDoesNotBufferAllDecompressedData() throws Exception {
+        // A small input that inflates to more than 64 MiB. The decompressed data must be handed downstream while
+        // decoding instead of being collected until the whole input was consumed. The zeros are followed by a few
+        // incompressible bytes so that the stream does not end in the middle of a back-reference.
+        final int size = 64 * 1024 * 1024 + 4096;
+        final long memoryLimit = 16 * 1024 * 1024;
+        byte[] data = new byte[size];
+        byte[] tail = new byte[4096];
+        new Random(12345L).nextBytes(tail);
+        System.arraycopy(tail, 0, data, size - tail.length, tail.length);
+        byte[] compressed = Encoder.compress(data, new Encoder.Parameters().setQuality(4).setWindow(16));
+        assertTrue(compressed.length < 100 * 1024);
+
+        UnpooledByteBufAllocator allocator = new UnpooledByteBufAllocator(false);
+        MemoryTrackingHandler handler = new MemoryTrackingHandler(allocator);
+        EmbeddedChannel ch = new EmbeddedChannel(new BrotliDecoder(), handler);
+        ch.config().setAllocator(allocator);
+        try {
+            ch.writeInbound(Unpooled.wrappedBuffer(compressed));
+            assertEquals(size, handler.total);
+            assertTrue(handler.maxUsedMemory < memoryLimit,
+                    "decoder held " + handler.maxUsedMemory + " bytes of decompressed data");
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    private static final class MemoryTrackingHandler extends ChannelInboundHandlerAdapter {
+        private final UnpooledByteBufAllocator allocator;
+        long total;
+        long maxUsedMemory;
+
+        MemoryTrackingHandler(UnpooledByteBufAllocator allocator) {
+            this.allocator = allocator;
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            ByteBuf buf = (ByteBuf) msg;
+            try {
+                total += buf.readableBytes();
+                maxUsedMemory = Math.max(maxUsedMemory,
+                        allocator.metric().usedHeapMemory() + allocator.metric().usedDirectMemory());
+            } finally {
+                buf.release();
+            }
+        }
     }
 }

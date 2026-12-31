@@ -20,6 +20,9 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufInputStream;
 import io.netty.buffer.Unpooled;
+import io.netty.buffer.UnpooledByteBufAllocator;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.CharsetUtil;
 import io.netty.util.ReferenceCountUtil;
@@ -429,6 +432,51 @@ public abstract class ZlibTest {
         assertEquals(maxAllocation, alloc.getMaxAllocation());
         assertTrue(decoder.isClosed());
         assertFalse(chDecoder.finish());
+    }
+
+    @Test
+    public void testZipBombDoesNotBufferAllDecompressedData() throws Exception {
+        // Less than 100 KiB of input that inflate to 64 MiB. The decompressed data must be handed downstream while
+        // decoding instead of being collected until the whole input was consumed.
+        final int size = 64 * 1024 * 1024;
+        final long memoryLimit = 16 * 1024 * 1024;
+        byte[] compressed = deflate(new byte[size]);
+        assertTrue(compressed.length < 100 * 1024);
+
+        UnpooledByteBufAllocator allocator = new UnpooledByteBufAllocator(false);
+        MemoryTrackingHandler handler = new MemoryTrackingHandler(allocator);
+        EmbeddedChannel chDecoder = new EmbeddedChannel(createDecoder(ZlibWrapper.ZLIB), handler);
+        chDecoder.config().setAllocator(allocator);
+        try {
+            chDecoder.writeInbound(Unpooled.wrappedBuffer(compressed));
+            assertEquals(size, handler.total);
+            assertTrue(handler.maxUsedMemory < memoryLimit,
+                    "decoder held " + handler.maxUsedMemory + " bytes of decompressed data");
+        } finally {
+            chDecoder.finishAndReleaseAll();
+        }
+    }
+
+    private static final class MemoryTrackingHandler extends ChannelInboundHandlerAdapter {
+        private final UnpooledByteBufAllocator allocator;
+        long total;
+        long maxUsedMemory;
+
+        MemoryTrackingHandler(UnpooledByteBufAllocator allocator) {
+            this.allocator = allocator;
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            ByteBuf buf = (ByteBuf) msg;
+            try {
+                total += buf.readableBytes();
+                maxUsedMemory = Math.max(maxUsedMemory,
+                        allocator.metric().usedHeapMemory() + allocator.metric().usedDirectMemory());
+            } finally {
+                buf.release();
+            }
+        }
     }
 
     private static byte[] gzip(byte[] bytes) throws IOException {
